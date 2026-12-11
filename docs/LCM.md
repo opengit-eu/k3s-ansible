@@ -1,37 +1,37 @@
 # LCM: k3s upgrade runbook (kates1/2/3)
 
-Scope: patch and minor upgrades with the playbooks in this repo, plus the Rook chart bump and the final kernel reboot. The cluster is a three-node HA embedded-etcd k3s cluster with Rook-Ceph. Current k3s: `v1.35.0+k3s1`. Target: `v1.37.2+k3s1`, then the pending kernel reboot. Upgrade one Kubernetes minor per window and pin every version.
+Scope: patch and minor upgrades with the playbooks in this repo, plus the Rook chart bump and the final kernel reboot. The cluster is a three-node HA embedded-etcd k3s cluster with Rook-Ceph. Current k3s: `v1.35.0+k3s1`. Target: `v1.37.3+k3s1` (latest 1.37 patch at time of review), then the pending kernel reboot. Upgrade one Kubernetes minor per window and pin every version.
 
 ## 1. Path
 
 | # | Step | Version | When |
 |---|---|---|---|
-| 1 | k3s patch | `v1.35.0+k3s1` -> `v1.35.10+k3s1` | first window |
-| 2 | Rook chart | `v1.19.0` -> `v1.19.12` -> `v1.20.9` -> `v1.21.1` | after step 1, before step 3 |
-| 3 | k3s minor | `v1.35.10+k3s1` -> `v1.36.6+k3s1` | after step 2 |
-| 4 | k3s minor | `v1.36.6+k3s1` -> `v1.37.2+k3s1` | after step 3 |
-| 5 | kernel reboot | `6.8.0-90`/`6.8.0-111` -> `6.8.0-147` | after step 4 |
-| 6 | future minor | `v1.37.2+k3s1` -> next stable | repeat |
+| 1 | k3s patch | `v1.35.0+k3s1` -> `v1.35.11+k3s1` | first window |
+| 2 | Rook chart | `v1.19.0` -> `v1.19.12` -> `v1.20.10` -> `v1.21.4` | after step 1, before step 3 |
+| 3 | k3s minor | `v1.35.11+k3s1` -> `v1.36.7+k3s1` | after step 2 |
+| 4 | k3s minor | `v1.36.7+k3s1` -> `v1.37.3+k3s1` | after step 3 |
+| 5 | kernel reboot | `6.8.0-149` -> `6.8.0-155` | after step 4 |
+| 6 | future minor | `v1.37.3+k3s1` -> next stable | repeat |
 
 Rules:
 
 - One Kubernetes minor per window. Never jump `1.35` -> `1.37`.
-- Rook must be at least `v1.20.9` before 1.36. Rook v1.19 supports Kubernetes 1.30-1.35 only.
+- Rook must be at least `v1.20.x` before 1.36. Rook v1.19 supports Kubernetes 1.30-1.35 only; Rook 1.20 supports 1.31-1.37; Rook 1.21 supports 1.32-1.37.
 - Do not combine the Rook bump, a k3s minor, and the reboot in one window.
 - Pin `k3s_version` in the inventory. Never use the `stable` channel.
 - Every window gets its own etcd snapshots and health gate.
-- Versions are as of 2026-11-04. If a newer patch exists, use the latest patch of the same minor.
+- Versions were rechecked on 2026-12-11. If a newer patch exists on execution day, use the latest patch of the same minor (do not substitute a newer minor).
 
 ### Cluster facts
 
 | | kates1 | kates2 | kates3 |
 |---|---|---|---|
 | IP / ssh port | 95.217.88.156 / 2849 | 95.217.145.242 / 2849 | 95.216.73.32 / 2849 |
-| Role | etcd + control-plane, mon, mgr, **RGW**, 2 OSD | etcd + control-plane, mon, 2 OSD | etcd + control-plane, mon, mgr, **2x MDS**, 2 OSD |
-| Root disk free | 9.2G (81%) | 9.8G (80%) | 17G (65%) |
-| Running kernel | 6.8.0-111 | 6.8.0-90 | 6.8.0-90 |
+| Role | etcd + control-plane, mon, mgr, 2 OSD | etcd + control-plane, mon, **2x MDS**, 2 OSD | etcd + control-plane, mon, mgr, **RGW**, 2 OSD |
+| Root disk free | 18G (63% used) | 18G (63% used) | 19G (60% used) |
+| Running kernel | 6.8.0-149-generic | 6.8.0-149-generic | 6.8.0-149-generic |
 
-All three have `6.8.0-147` installed and `/var/run/reboot-required` set. Uptime is 181 days. Both MDS daemons are on kates3 and the only RGW is on kates1, so draining those nodes takes CephFS or S3 down.
+All three have `6.8.0-155-generic` installed and `/var/run/reboot-required` set. Both MDS daemons are on kates2 and the only RGW is on kates3, so draining/rebooting kates2 takes CephFS down and draining/rebooting kates3 takes S3 down. (Recheck placement before the reboot window; Rook may reschedule daemons.)
 
 ## 2. Before every window
 
@@ -54,7 +54,7 @@ You are prompted for the sudo password once per `ansible-playbook` run.
 ### 2.2 Inventory must contain
 
 ```yaml
-    k3s_version: v1.35.10+k3s1   # the target for this window
+    k3s_version: v1.35.11+k3s1   # the target for this window
     k3s_server_config_mode: "0600"
     server_config_yaml: |
       flannel-arg:
@@ -78,21 +78,20 @@ The two hashes must be identical. The real token is in `/etc/systemd/system/k3s.
 
 On kates1 as `bs`, run `export KUBECONFIG=$HOME/.kube/config`. Plain `kubectl` tries `/etc/rancher/k3s/k3s.yaml` and fails with permission denied.
 
-Baseline before the first window (2026-11-04):
+Baseline observed 2026-12-11 (recheck before the window):
 
-| Check | Expected |
+| Check | Expected / observed |
 |---|---|
-| Nodes | 3x Ready on the current version |
+| Nodes | 3x Ready on `v1.35.0+k3s1` |
 | Non-Running pods | none |
 | etcd voters | kates1/2/3 all `True` |
 | Rook operator | `docker.io/rook/ceph:v1.19.0` |
-| Ceph | `HEALTH_WARN`, 505/505 PGs `active+clean`, 6/6 OSD up/in, mons b,c,d in quorum |
-| Known warning | `too many PGs per OSD (252 > max 250)` — pre-existing, leave it alone |
-| Must be fixed | `mons b,c are low on available space` |
-| MDS | 1 active + 1 hot standby, both on kates3 |
-| RGW | 1 daemon, on kates1 |
+| Ceph | `HEALTH_OK`, 433/433 PGs `active+clean`, 6/6 OSD up/in, 3 mons in quorum |
+| MDS | 1 active + 1 hot standby-replay, both on kates2 |
+| RGW | 1 daemon, on kates3 |
+| ArgoCD | all applications `Synced`/`Healthy` |
 
-After the Rook bump, the operator image changes to the chart version you deployed; keep the rest of the baseline.
+After the Rook bump, the operator image changes to the chart version you deployed; keep the rest of the baseline. Reconfirm MDS/RGW placement before the reboot window (Rook may reschedule them).
 
 ```bash
 kubectl get nodes -o wide
@@ -104,9 +103,9 @@ kubectl -n rook-ceph get cephcluster
 kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph status
 ```
 
-Gate: no warnings other than the known PG warning. No mon low-space, no OSD down, no PG degraded, 3 mons in quorum, 6 OSD up/in. Any new warning means stop.
+Gate: `HEALTH_OK` (or only a known, understood warning). No mon low-space, no OSD down, no PG degraded, 3 mons in quorum, 6 OSD up/in. Any new warning means stop.
 
-Fix the mon low-space warning before the window:
+If a mon reports low space, clean up before the window:
 
 ```bash
 ssh -t kates1 'sudo apt-get clean; sudo journalctl --vacuum-size=500M; du -xh / --max-depth=2 2>/dev/null | sort -rh | head -15'
@@ -119,10 +118,10 @@ Find the usage before deleting anything. Do not remove the running kernel.
 ```bash
 for h in kates1 kates2 kates3; do ssh $h 'df -h /; df -i /'; done
 for h in kates1 kates2 kates3; do
-  ssh $h 'curl -sIL -m 20 https://github.com/k3s-io/k3s/releases/download/v1.35.10%2Bk3s1/k3s | grep -m1 HTTP'
+  ssh $h 'curl -sIL -m 20 https://github.com/k3s-io/k3s/releases/download/v1.35.11%2Bk3s1/k3s | grep -m1 HTTP'
 done
 for h in kates1 kates2 kates3; do
-  ssh -t $h 'sudo k3s etcd-snapshot save --name pre-v1.35.10 && sudo k3s etcd-snapshot ls | tail -5'
+  ssh -t $h 'sudo k3s etcd-snapshot save --name pre-v1.35.11 && sudo k3s etcd-snapshot ls | tail -5'
 done
 ```
 
@@ -142,17 +141,17 @@ Users should expect brief API, CephFS and S3 blips, but no data loss.
 
 ## 3. Rook chart bump
 
-**When: after `v1.35.10+k3s1`, before `v1.36.6+k3s1`.**
+**When: after `v1.35.11+k3s1`, before `v1.36.7+k3s1`.**
 
-In the infra repo, bump the Rook Helm chart in this order:
+In the infra repo, bump the Rook Helm chart in this order (use the latest patch in each line on execution day):
 
 | Step | Chart version | Note |
 |---|---|---|
 | 1 | `v1.19.12` | latest 1.19 patch |
-| 2 | `v1.20.9` | minimum for Kubernetes 1.36/1.37 |
-| 3 | `v1.21.1` | recommended/latest |
+| 2 | `v1.20.10` | supports Kubernetes 1.31-1.37; minimum line for 1.36 |
+| 3 | `v1.21.4` | current line; supports Kubernetes 1.32-1.37 |
 
-Rook v1.19 supports Kubernetes 1.30-1.35 only. 1.36 and 1.37 need at least `v1.20.9`. Do not start the 1.36 upgrade until the Rook rollout is healthy. Follow the Rook release notes for chart-specific changes. This is separate from `playbooks/upgrade.yml`, which only upgrades k3s.
+Rook v1.19 supports Kubernetes 1.30-1.35 only. 1.36 and 1.37 need at least Rook 1.20.x. Do not start the 1.36 upgrade until the Rook rollout is healthy. Follow the Rook release/upgrade notes for chart-specific changes (CRDs, CSI operator resources, and any key-rotation/CVE guidance called out by the target release). Rook 1.21 enables Ceph msgrv2 by default (kernel 5.11+ required; nodes are on 6.8.x). This is separate from `playbooks/upgrade.yml`, which only upgrades k3s.
 
 ## 4. Upgrade loop (repeat for every k3s window)
 
@@ -210,7 +209,7 @@ Expected:
 - All etcd voters are `True`.
 - No pods outside `Running`/`Completed`.
 - All ArgoCD applications are `Synced`/`Healthy`.
-- Ceph shows only the known PG warning; 505 PGs `active+clean`, 3 mons in quorum, 6 OSD up/in.
+- Ceph is `HEALTH_OK` (or only a known, understood warning); all PGs `active+clean`, 3 mons in quorum, 6 OSD up/in.
 
 Wait for PGs to return to `active+clean` before the next node. Budget roughly 15-30 minutes per node for a minor bump, longer for the 1.37 etcd hop.
 
@@ -229,21 +228,21 @@ Smoke-test RBD, CephFS and S3, then commit the inventory change. Do not commit a
 
 | Window | From | To | Inventory | Note |
 |---|---|---|---|---|
-| 1 | `v1.35.0+k3s1` | `v1.35.10+k3s1` | `k3s_version: v1.35.10+k3s1` | patch |
-| — | Rook `v1.19.0` | `v1.21.1` (via `v1.19.12`, `v1.20.9`) | infra repo chart | section 3 |
-| 2 | `v1.35.10+k3s1` | `v1.36.6+k3s1` | `k3s_version: v1.36.6+k3s1` | containerd 2.3 |
-| 3 | `v1.36.6+k3s1` | `v1.37.2+k3s1` | `k3s_version: v1.37.2+k3s1` | etcd `3.6` -> `3.7` |
+| 1 | `v1.35.0+k3s1` | `v1.35.11+k3s1` | `k3s_version: v1.35.11+k3s1` | patch (latest 1.35.x confirmed 2026-12-11) |
+| — | Rook `v1.19.0` | `v1.21.4` (via `v1.19.12`, `v1.20.10`) | infra repo chart | section 3 |
+| 2 | `v1.35.11+k3s1` | `v1.36.7+k3s1` | `k3s_version: v1.36.7+k3s1` | minor; includes containerd 2.3 |
+| 3 | `v1.36.7+k3s1` | `v1.37.3+k3s1` | `k3s_version: v1.37.3+k3s1` | minor; includes etcd `3.6` -> `3.7` |
 
-Window 3 is the etcd `3.6.14` -> `3.7.1` hop. Take fresh snapshots on all three nodes, keep the etcd-voter gate strict, and do not move to the next node while a member is still a learner.
+Window 3 is the etcd `3.6` -> `3.7` hop. Take fresh snapshots on all three nodes, keep the etcd-voter gate strict, and do not move to the next node while a member is still a learner.
 
-The versions are what the channel returned on 2026-11-04. If a newer patch exists, substitute the latest patch of the same minor; do not substitute a newer minor.
+Versions were rechecked on 2026-12-11. If a newer patch exists on execution day, substitute the latest patch of the same minor; do not substitute a newer minor.
 
 ## 6. Final reboot pass
 
-Do this after `v1.37.2+k3s1`. One node at a time:
+Do this after `v1.37.3+k3s1` (or the latest 1.37 patch used). One node at a time:
 
 1. `ceph osd set noout`.
-2. `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`. Rook PDBs may block this by design. Four app PDBs allow **0** disruptions and will hang the drain: `forgejo/forgejo-db-primary`, `offen/offen-db-primary`, `docs-staging/docs-website-staging-static-site`, `stichting-staging/stichting-website-staging-static-site`. Plan around them; do not use `--disable-eviction`. kates3 holds both MDS, so CephFS goes down while it reboots; kates1 holds the only RGW, so S3 goes down.
+2. `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data`. Rook PDBs may block this by design. Four app PDBs allow **0** disruptions and will hang the drain: `forgejo/forgejo-db-primary`, `offen/offen-db-primary`, `docs-staging/docs-website-staging-static-site`, `stichting-staging/stichting-website-staging-static-site`. Plan around them; do not use `--disable-eviction`. As observed 2026-12-11, kates2 holds both MDS (CephFS impact) and kates3 holds the only RGW (S3 impact); recheck placement before the window.
 3. `ansible-playbook playbooks/reboot.yml -i inventory --limit <node>`.
 4. Wait for Ready and the Ceph baseline, then `kubectl uncordon <node>`.
 5. Next node. `ceph osd unset noout` at the end.
@@ -256,7 +255,7 @@ for h in kates1 kates2 kates3; do
 done
 ```
 
-All three should report `6.8.0-147-generic` and `reboot clear`. Then clean up on each node:
+All three should report `6.8.0-155-generic` (or the pending kernel at execution time) and `reboot clear`. Then clean up on each node:
 
 ```bash
 # only after confirming uname -r is the new kernel
@@ -289,11 +288,11 @@ Before starting, check the Rook support matrix at https://rook.io/docs/rook/late
 
 ## 9. Checklist
 
-- [ ] `v1.35.10+k3s1`: pre-flight, token hash, inventory MTU/`0600`, baseline, snapshots, kates2 -> kates3 -> kates1 gates, commit
-- [ ] Rook chart `v1.19.12` -> `v1.20.9` -> `v1.21.1`, rollout healthy
-- [ ] `v1.36.6+k3s1`: pre-flight, baseline, snapshots, kates2 -> kates3 -> kates1 gates, commit
-- [ ] `v1.37.2+k3s1`: pre-flight, fresh snapshots (etcd `3.6` -> `3.7`), kates2 -> kates3 -> kates1 gates, commit
+- [ ] `v1.35.11+k3s1`: pre-flight, token hash, inventory MTU/`0600`, baseline, snapshots, kates2 -> kates3 -> kates1 gates, commit
+- [ ] Rook chart `v1.19.12` -> `v1.20.10` -> `v1.21.4`, rollout healthy (check release notes / CRD+CSI operator steps)
+- [ ] `v1.36.7+k3s1`: pre-flight, baseline, snapshots, kates2 -> kates3 -> kates1 gates, commit
+- [ ] `v1.37.3+k3s1`: pre-flight, fresh snapshots (etcd `3.6` -> `3.7`), kates2 -> kates3 -> kates1 gates, commit
 - [ ] `noout` unset, RBD/CephFS/S3 smoke tests passed
-- [ ] Reboot pass done; `uname -r` is `6.8.0-147-generic`; `/var/run/reboot-required` is gone
+- [ ] Reboot pass done; `uname -r` is `6.8.0-155-generic` (or pending kernel at execution time); `/var/run/reboot-required` is gone
 - [ ] Old kernels and disk cleaned up
 - [ ] Next minor: Rook support checked first
