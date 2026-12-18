@@ -153,7 +153,64 @@ In the infra repo, bump the Rook Helm chart in this order (use the latest patch 
 | 2 | `v1.20.11` | latest 1.20 patch; supports Kubernetes 1.31-1.37; minimum line for 1.36 |
 | 3 | `v1.21.4` | current line; supports Kubernetes 1.32-1.37 |
 
-Rook v1.19 supports Kubernetes 1.30-1.35 only. 1.36 and 1.37 need at least Rook 1.20.x. Do not start the 1.36 upgrade until the Rook rollout is healthy. Follow the Rook release/upgrade notes for chart-specific changes (CRDs, CSI operator resources, and any key-rotation/CVE guidance called out by the target release). Rook 1.21 requires Ceph msgrv2 by default (kernel 5.11+ required; nodes are on 6.8.x; opt out with `network.connections.requireMsgr2: false`). Existing mounts keep using msgrv1 until they are remounted, and mons only drop v1 once new mons are deployed (for example after a mon failover). This is separate from `playbooks/upgrade.yml`, which only upgrades k3s.
+Rook v1.19 supports Kubernetes 1.30-1.35 only. 1.36 and 1.37 need at least Rook 1.20.x. Do not start the 1.36 upgrade until the Rook rollout is healthy. Follow the Rook release/upgrade notes for chart-specific changes (CRDs, CSI operator resources, and any key-rotation/CVE guidance called out by the target release). Rook 1.21 requires Ceph msgrv2 by default, but `rook-ceph-cluster-values.yaml` already sets `network.connections.requireMsgr2: false`, so nothing changes unless you remove that line (kernel 5.11+ required; nodes are on 6.8.x). This is separate from `playbooks/upgrade.yml`, which only upgrades k3s.
+
+### 3.1 Helm upgrade procedure
+
+Rook was installed with Helm as two releases in namespace `rook-ceph`: the operator (`rook-ceph`, values `rook-ceph-values.yaml` in the repo root) and the cluster (`rook-ceph-cluster`, values `rook-ceph-cluster-values.yaml` in the repo root). Upgrade both, operator first, once per chart version in the table above (`v1.19.12`, then `v1.20.11`, then `v1.21.4`). Both charts must be on the same version. Read the release notes of the target version first.
+
+**Fix the values files before the first bump.** Both files are full copies of the 1.19.0 chart defaults, so `-f` freezes every default at 1.19.0:
+
+- `rook-ceph-values.yaml` pins `image.tag: v1.19.0` and the `tag:` of `csi.cephcsi`, `csi.registrar`, `csi.provisioner`, `csi.snapshotter`, `csi.attacher`, `csi.resizer` and `csi.csiAddons`. Delete these `tag:` lines (keep `repository`). Otherwise `helm upgrade` succeeds but the operator stays on `v1.19.0` and CSI stays on the old images.
+- `rook-ceph-cluster-values.yaml` has `toolbox.enabled: false`, but this runbook uses `deploy/rook-ceph-tools`. Check who owns it: `kubectl -n rook-ceph get deploy rook-ceph-tools -L app.kubernetes.io/managed-by`. If it says `Helm`, set `toolbox.enabled: true` first, or the upgrade deletes the toolbox. If not, leave it.
+- Check that the files match what is deployed: `helm get values -n rook-ceph rook-ceph` and `helm get values -n rook-ceph rook-ceph-cluster`. Then diff each file against `helm show values rook-release/<chart> --version $ROOK_VERSION` for new keys.
+- Optional for the window: set `cephClusterSpec.upgradeOSDRequiresHealthyPGs: true` so OSD restarts wait for clean PGs.
+
+```bash
+# Helm client must be installed (helm version); refresh the repo
+helm repo update rook-release
+helm search repo rook-release/rook-ceph --versions | head
+
+# Set per step; keep the same version for operator and cluster
+export ROOK_VERSION=v1.19.12
+
+# 1. Operator (preview first with: helm diff upgrade ... or helm upgrade --dry-run ...)
+helm upgrade --namespace rook-ceph rook-ceph rook-release/rook-ceph \
+  --version $ROOK_VERSION -f rook-ceph-values.yaml
+kubectl -n rook-ceph rollout status deploy/rook-ceph-operator
+kubectl -n rook-ceph get deploy rook-ceph-operator -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'  # must show $ROOK_VERSION
+
+# 2. Cluster (only after the operator is Running and Ceph is HEALTH_OK)
+helm upgrade --namespace rook-ceph rook-ceph-cluster rook-release/rook-ceph-cluster \
+  --version $ROOK_VERSION --set operatorNamespace=rook-ceph \
+  -f rook-ceph-cluster-values.yaml
+```
+
+Gate before the next chart version (the operator rolls mons, mgrs, OSDs, MDS and RGW one by one; wait for it to finish):
+
+```bash
+kubectl -n rook-ceph get cephcluster                       # Phase Ready, Ceph version as expected
+kubectl -n rook-ceph get deploy -l rook_cluster=rook-ceph -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.rook-version}{"\n"}{end}'
+kubectl -n rook-ceph get pods | grep -vE 'Running|Completed'
+kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph status
+```
+
+- All Rook-managed deployments must report the new `rook-version` and Ceph must be `HEALTH_OK` with all PGs `active+clean` before the next step.
+- If a new chart needs new values keys, add them to the two files in the repo root and commit them with the bump.
+- Helm does not upgrade CRDs on `helm upgrade` for most charts. Check the release notes; the `rook-ceph` chart installs CRDs unless `crds.enabled: false` is set in its values.
+- Do not skip a minor line (`1.19` -> `1.21`). Do not roll back the Rook chart across a minor; fix forward.
+- If Rook is managed by ArgoCD instead of the CLI, bump the chart `targetRevision` in the infra repo, not with `helm upgrade`, so the app stays `Synced`.
+
+### 3.2 Expected downtime
+
+No outage is expected, only short blips. Checked against `rook-ceph-cluster-values.yaml`:
+
+- **No Ceph upgrade.** The Ceph image is pinned (`cephImage.tag: v19.2.3`), so the bump only relabels and rolls the Rook daemons. Confirm in the release notes that each Rook line supports Ceph 19.2.3; do not change the Ceph image in the same window.
+- **S3: blip.** `gateway.instances: 1`, so the RGW restart (seconds to about 2 minutes) takes S3 down. Set `instances: 2` beforehand if that is not acceptable.
+- **CephFS: blip.** `activeCount: 1` with `activeStandby: true`; the failover stalls CephFS for seconds to tens of seconds.
+- **RBD, mons, mgr, OSDs: none expected.** 3 mons, 2 mgrs, 3x replicated pools; OSDs restart one at a time. Short PG peering warnings are normal.
+- **CSI:** existing mounts keep working; provisioning and attach are briefly delayed during the operator rollout.
+- `skipUpgradeChecks: false` and `continueUpgradeAfterChecksEvenIfNotHealthy: false` are set: Rook pauses instead of pushing on. Keep them.
 
 ## 4. Upgrade loop (repeat for every k3s window)
 
@@ -176,6 +233,8 @@ Order: **kates2, kates3, kates1.** kates1 is last because it is the API endpoint
 ```bash
 # optional insurance; unset at the end
 kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd set noout
+kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd set nobackfill
+kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd set norebalance
 
 ansible-playbook playbooks/upgrade.yml -i inventory --limit kates2
 # gate
