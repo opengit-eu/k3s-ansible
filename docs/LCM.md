@@ -59,11 +59,13 @@ You are prompted for the sudo password once per `ansible-playbook` run.
     server_config_yaml: |
       flannel-arg:
         - "mtu=1450"
+      disable:
+        - servicelb
 ```
 
-The role rewrites `/etc/rancher/k3s/config.yaml` completely. Without `server_config_yaml`, the live `mtu=1450` is lost. Without `0600`, the token is written world-readable.
+The role rewrites `/etc/rancher/k3s/config.yaml` completely. Without `server_config_yaml`, the live `mtu=1450` is lost and `servicelb` is no longer disabled (k3s would start its built-in ServiceLB again). Without `0600`, the token is written world-readable.
 
-Expected result: kates1 gets `token`, `tls-san`, `cluster-init`, `flannel-arg`; kates2/3 get `token`, `tls-san`, `server: https://95.217.88.156:6443`, `flannel-arg`.
+Expected result: kates1 gets `token`, `tls-san`, `cluster-init`, `flannel-arg`, `disable`; kates2/3 get `token`, `tls-san`, `server: https://95.217.88.156:6443`, `flannel-arg`, `disable`.
 
 ### 2.3 Token hash
 
@@ -203,7 +205,7 @@ kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph status
 Expected:
 
 - `k3s --version` shows the target version and `systemctl is-active k3s` says `active`.
-- `config.yaml` has `flannel-arg` with `mtu=1450`, mode `600`.
+- `config.yaml` has `flannel-arg` with `mtu=1450` and `disable: [servicelb]`, mode `600`.
 - `flannel.1` reports `mtu 1450`.
 - The node is `Ready` on the target version; the other two are unchanged.
 - All etcd voters are `True`.
@@ -213,7 +215,7 @@ Expected:
 
 Wait for PGs to return to `active+clean` before the next node. Budget roughly 15-30 minutes per node for a minor bump, longer for the 1.37 etcd hop.
 
-**Stop and do not proceed** if the node is not `Ready` after about 5 minutes, an etcd member is not a voter, an OSD is down, `config.yaml` is missing `flannel-arg`, an ArgoCD app is `Degraded`, or Ceph shows a new warning. See section 7.
+**Stop and do not proceed** if the node is not `Ready` after about 5 minutes, an etcd member is not a voter, an OSD is down, `config.yaml` is missing `flannel-arg` or `disable: servicelb`, an ArgoCD app is `Degraded`, or Ceph shows a new warning. See section 7.
 
 ### 4.4 Finish the window
 
@@ -267,7 +269,7 @@ done
 ## 7. Rollback / when it goes wrong
 
 - **Node won't start.** Read the logs: `ssh <n> 'journalctl -u k3s -n 100 --no-pager'`. Likely causes are a bad `config.yaml`, a full disk or MTU.
-- **Bad config.** Fix `/etc/rancher/k3s/config.yaml` by hand (token, `tls-san`, `server: https://95.217.88.156:6443` on kates2/3, `flannel-arg`), then `sudo systemctl restart k3s`.
+- **Bad config.** Fix `/etc/rancher/k3s/config.yaml` by hand (token, `tls-san`, `server: https://95.217.88.156:6443` on kates2/3, `flannel-arg`, `disable: [servicelb]`), then `sudo systemctl restart k3s`.
 - **Need to downgrade.** Same minor only. The role will not do it:
   ```bash
   ssh -t <n> 'sudo INSTALL_K3S_VERSION=<previous> INSTALL_K3S_SKIP_START=true /usr/local/bin/k3s-install.sh && sudo systemctl restart k3s'
